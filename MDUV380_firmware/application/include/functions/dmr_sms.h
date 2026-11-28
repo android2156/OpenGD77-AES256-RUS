@@ -44,6 +44,8 @@ typedef struct
 /* ---- lifecycle --------------------------------------------------------- */
 /* Load the message store from flash into the CCM working copy. Call once at boot. */
 void dmrSmsInit(void);
+/* Force MSGC config reload on next access (safe without resetting RX/store state). */
+void dmrSmsCfgReload(void);
 
 /* ---- store query (UI) -------------------------------------------------- */
 /* Count of messages for a folder: outgoing!=0 -> Sent, ==0 -> Inbox. */
@@ -98,6 +100,8 @@ int  dmrSmsRxTrace(uint8_t *out, int maxlen);
  * Decrypt a completed PDU, store it to the Inbox, and pop a notification. Safe to
  * call every main-loop tick; does nothing unless a PDU has been reassembled. */
 void dmrSmsRxTick(void);
+/* Show persistent full-screen new-SMS alert in Channel/VFO mode (returns 1 if shown). */
+int  menuMessagesShowNewAlert(void);
 
 /* ---- config (quick-text presets + default recipient) ------------------- *
  * Read from the MSGC custom-data block written by the CHIRP module. */

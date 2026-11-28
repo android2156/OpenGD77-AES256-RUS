@@ -8,8 +8,10 @@
 #include "user_interface/uiUtilities.h"
 #include "functions/trx.h"
 #include "functions/dmr_sms.h"
+#include "functions/dmr_data.h"
 #include "crypto/dmr_aes.h"
 #include "io/keyboard.h"
+#include "io/buttons.h"
 #include <string.h>
 #include <stdlib.h>
 
@@ -32,7 +34,8 @@ static inline bool isRussianUI(void)
 
 #define TR(en, ru) (isRussianUI() ? (ru) : (en))
 
-enum { MSG_HOME = 0, MSG_LIST, MSG_READ, MSG_COMPOSE, MSG_RECIPIENT, MSG_RESULT };
+enum { MSG_HOME = 0, MSG_LIST, MSG_READ, MSG_COMPOSE, MSG_RECIPIENT, MSG_RESULT, MSG_ALERT };
+static uint8_t s_openAsAlert = 0;  /* main RAM (.bss), zeroed at boot */
 
 static struct
 {
@@ -55,14 +58,17 @@ static void readUpdate(void);
 static void composeUpdate(void);
 static void recipientUpdate(void);
 static void resultUpdate(void);
+static void alertUpdate(void);
 static void homeEvent(uiEvent_t *ev, menuStatus_t *ec);
 static void listEvent(uiEvent_t *ev);
 static void readEvent(uiEvent_t *ev);
 static void composeEvent(uiEvent_t *ev);
 static void recipientEvent(uiEvent_t *ev);
+static void alertEvent(uiEvent_t *ev);
 
 static void gotoHome(void)
 {
+	s_openAsAlert = 0;
 	keypadAlphaEnable = false;
 	keypadAlphaRussian = false;
 	keyboardResetAlpha();
@@ -78,6 +84,14 @@ menuStatus_t menuMessages(uiEvent_t *ev, bool isFirstRun)
 	{
 		memset(&s_msg, 0, sizeof s_msg);
 		dmrSmsInit();
+		if (s_openAsAlert)
+		{
+			s_openAsAlert = 0;
+			s_msg.view = MSG_ALERT;
+			alertUpdate();
+			return MENU_STATUS_SUCCESS;
+		}
+		dmrSmsCfgReload();
 		gotoHome();
 		return (MENU_STATUS_LIST_TYPE | MENU_STATUS_SUCCESS);
 	}
@@ -104,9 +118,39 @@ menuStatus_t menuMessages(uiEvent_t *ev, bool isFirstRun)
 			case MSG_READ:      readEvent(ev);            break;
 			case MSG_COMPOSE:   composeEvent(ev);         break;
 			case MSG_RECIPIENT: recipientEvent(ev);       break;
+			case MSG_ALERT:     alertEvent(ev);           break;
 		}
 	}
 	return exitCode;
+}
+
+int menuMessagesShowNewAlert(void)
+{
+	int cur = menuSystemGetCurrentMenuNumber();
+	if ((cur == MENU_MESSAGES) && (s_msg.view == MSG_ALERT))
+	{
+		alertUpdate();
+		return 1;
+	}
+	if (trxIsTransmitting || trxTransmissionEnabled || dmrDataTxActive() ||
+			((buttonsRead() & BUTTON_PTT) != 0) ||
+			uiDataGlobal.Scan.active || uiDataGlobal.Scan.toneActive ||
+			(uiDataGlobal.FreqEnter.index > 0))
+	{
+		return 0;
+	}
+	if ((cur == UI_CHANNEL_MODE) || (cur == UI_VFO_MODE))
+	{
+		s_openAsAlert = 1;
+		menuSystemPushNewMenu(MENU_MESSAGES);
+		if (menuSystemGetCurrentMenuNumber() != MENU_MESSAGES)
+		{
+			s_openAsAlert = 0;
+			return 0;
+		}
+		return 1;
+	}
+	return 0;
 }
 
 /* ============================ HOME ===================================== */
@@ -159,6 +203,7 @@ static void openFolderAt(int folder, int cursor)
 
 static void openFolder(int folder)
 {
+	if (folder == 0) { dmrSmsMarkAllRead(); }
 	openFolderAt(folder, 0);
 }
 
@@ -166,9 +211,30 @@ static void startCompose(void)
 {
 	memset(s_msg.compose, 0, sizeof s_msg.compose);
 	s_msg.composePos = 0;
+	memset(s_msg.rcpt, 0, sizeof s_msg.rcpt);
+	s_msg.rcptPos = 0;
 	s_msg.presetIdx = -1;
 	s_msg.view = MSG_COMPOSE;
 	keypadAlphaRussian = true;   // Default to Russian [РУС] when opening New Message
+	keyboardResetAlpha();
+	keypadAlphaEnable = true;
+	composeUpdate();
+}
+
+static void startResend(const dmrSmsMessage_t *m)
+{
+	int cap = dmrSmsMaxLen();
+	int n = (m->textLen < cap) ? m->textLen : cap;
+	memset(s_msg.compose, 0, sizeof s_msg.compose);
+	memcpy(s_msg.compose, m->text, (size_t)n);
+	s_msg.compose[n] = 0;
+	s_msg.composePos = (int16_t)n;
+	snprintf(s_msg.rcpt, sizeof s_msg.rcpt, "%lu", (unsigned long)(m->peerId & 0x00FFFFFFu));
+	s_msg.rcptPos = (int16_t)strlen(s_msg.rcpt);
+	s_msg.rcptGroup = (m->flags & DMR_SMS_FLAG_GROUP) ? 1 : 0;
+	s_msg.presetIdx = -1;
+	s_msg.view = MSG_COMPOSE;
+	keypadAlphaRussian = true;
 	keyboardResetAlpha();
 	keypadAlphaEnable = true;
 	composeUpdate();
@@ -347,7 +413,14 @@ static void readUpdate(void)
 		displayPrintAt(2, y, line, FONT_SIZE_2);
 	}
 
-	displayPrintCentered(114, (char *)TR("SK2+GRN:del RED:back", "SK2+\307\305\313:\363\344\340\353 \312\320\300\321\315:\355\340\347\340\344"), FONT_SIZE_1);
+	if (s_msg.folder == 1)
+	{
+		displayPrintCentered(114, (char *)TR("G:resend SK2+G:del R:back", "\307\305\313:\357\356\342\362 SK2+\307:\363\344 \312\320:\355\340\347"), FONT_SIZE_1);
+	}
+	else
+	{
+		displayPrintCentered(114, (char *)TR("SK2+GRN:del RED:back", "SK2+\307\305\313:\363\344\340\353 \312\320\300\321\315:\355\340\347\340\344"), FONT_SIZE_1);
+	}
 	displayRender();
 }
 
@@ -361,7 +434,16 @@ static void readEvent(uiEvent_t *ev)
 		openFolderAt(s_msg.folder, s_msg.readIdx);
 		return;
 	}
-	if (KEYCHECK_SHORTUP(ev->keys, KEY_RED) || KEYCHECK_SHORTUP(ev->keys, KEY_GREEN))
+	if (KEYCHECK_SHORTUP(ev->keys, KEY_GREEN) && (s_msg.folder == 1))
+	{
+		const dmrSmsMessage_t *m = dmrSmsGet(s_msg.folder, s_msg.readIdx);
+		if (m != NULL)
+		{
+			startResend(m);
+			return;
+		}
+	}
+	if (KEYCHECK_SHORTUP(ev->keys, KEY_RED) || (KEYCHECK_SHORTUP(ev->keys, KEY_GREEN) && (s_msg.folder == 0)))
 	{
 		openFolderAt(s_msg.folder, s_msg.readIdx);
 		return;
@@ -467,7 +549,7 @@ static void composeEvent(uiEvent_t *ev)
 		if (strlen(s_msg.compose) == 0) { return; }
 		keypadAlphaEnable = false;
 		keyboardResetAlpha();
-		prefillRecipient();
+		if (s_msg.rcpt[0] == 0) { prefillRecipient(); }
 		s_msg.view = MSG_RECIPIENT;
 		recipientUpdate();
 		return;
@@ -605,6 +687,55 @@ static void resultUpdate(void)
 	}
 	displayPrintCentered(112, (char *)TR("any key: back", "\353\376\341\340\377 \352\355.: \355\340\347\340\344"), FONT_SIZE_1);
 	displayRender();
+}
+
+/* ============================ NEW SMS ALERT =========================== */
+static void alertUpdate(void)
+{
+	char cntBuf[28];
+	int unread = dmrSmsUnreadCount();
+
+	if (uiNotificationIsVisible())
+	{
+		uiNotificationHide(false);
+	}
+
+	displayClearBuf();
+	menuDisplayTitle((char *)currentLanguage->messages);
+
+	displayPrintCentered(36, (char *)TR("New Message!", "\315\356\342\356\345 \361\356\356\341\371\345\355\350\345!"), FONT_SIZE_3);
+	snprintf(cntBuf, sizeof cntBuf, TR("New messages: %d", "\315\356\342\373\365 \361\356\356\341\371\345\355\350\351: %d"), unread);
+	displayPrintCentered(64, cntBuf, FONT_SIZE_2);
+
+	displayDrawLine(0, 108, DISPLAY_SIZE_X - 1, 108, true);
+	const char *lblRead = TR("Read", "\317\360\356\367\350\362\340\362\374");
+	const char *lblIgn  = TR("Ignore", "\310\343\355\356\360");
+	int ignW = (int)strlen(lblIgn) * 8;
+	int ignX = (DISPLAY_SIZE_X - 4 > ignW) ? (DISPLAY_SIZE_X - 4 - ignW) : 0;
+	displayPrintAt(4, 114, (char *)lblRead, FONT_SIZE_2);
+	displayPrintAt((uint16_t)ignX, 114, (char *)lblIgn, FONT_SIZE_2);
+	displayRender();
+}
+
+static void alertEvent(uiEvent_t *ev)
+{
+	if ((ev->events & FUNCTION_EVENT) && (ev->function == FUNC_REDRAW))
+	{
+		alertUpdate();
+		return;
+	}
+	if ((ev->events & KEY_EVENT) == 0) { return; }
+
+	if (KEYCHECK_SHORTUP(ev->keys, KEY_GREEN))
+	{
+		openFolder(0);
+		return;
+	}
+	if (KEYCHECK_SHORTUP(ev->keys, KEY_RED))
+	{
+		menuSystemPopPreviousMenu();
+		return;
+	}
 }
 
 #endif // ENABLE_DMR_DATA

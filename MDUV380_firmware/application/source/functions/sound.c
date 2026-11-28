@@ -125,6 +125,15 @@ const int16_t MELODY_DTMF[] = { 1209, 10000, -1, -1 };
 //const int16_t MELODY_SK2_BEEP[] = { 392, 120, 784, 120, -1, -1 };
 //const int16_t MELODY_NSK2_BEEP[] = { 784, 120, 392, 120 , -1, -1 };
 const int16_t MELODY_BEEP_LOW_SHORT[] = { 400, 60, -1, -1 };
+// Classic Nokia-style Morse 'SMS' (... -- ...) alert at 1568 Hz (G6)
+const int16_t MELODY_SMS_RECEIVED[] = {
+	1568, 65, 0, 45, 1568, 65, 0, 45, 1568, 65,
+	0, 110,
+	1568, 170, 0, 45, 1568, 170,
+	0, 110,
+	1568, 65, 0, 45, 1568, 65, 0, 45, 1568, 65,
+	-1, -1
+};
 
 // To calculate the pitch use a spreadsheet etc   =ROUND(98*POWER(2, (NOTE_NUMBER/12)),0)
 static const int16_t freqs[64] = {0,104,110,117,123,131,139,147,156,165,175,185,196,208,220,233,247,262,277,294,311,330,349,370,392,415,440,466,494,523,554,587,622,659,698,740,784,831,880,932,988,1047,1109,1175,1245,1319,1397,1480,1568,1661,1760,1865,1976,2093,2217,2349,2489,2637,2794,2960,3136,3322,3520,3729};
@@ -203,7 +212,7 @@ void soundSetMelody(const int16_t *melody)
 {
 	rxPowerSavingSetState(ECOPHASE_POWERSAVE_INACTIVE);
 
-	if ((melody == MELODY_ERROR_BEEP) || (melody == MELODY_ACK_BEEP))
+	if ((melody == MELODY_ERROR_BEEP) || (melody == MELODY_ACK_BEEP) || (melody == MELODY_SMS_RECEIVED))
 	{
 		voicePromptsTerminate();
 	}

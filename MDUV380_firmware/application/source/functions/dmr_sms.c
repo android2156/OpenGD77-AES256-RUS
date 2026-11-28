@@ -21,7 +21,8 @@
 #include "functions/settings.h"   /* currentChannelData (per-channel encrypt byte, voice logic) */
 #include "crypto/dmr_aes.h"
 #include "crypto/dmr_aes_hook.h"
-#include "user_interface/menuSystem.h"   /* uiNotificationShow + NOTIFICATION_* */
+#include "user_interface/menuSystem.h"   /* uiNotificationShow + NOTIFICATION_* + displayLightTrigger */
+#include "functions/sound.h"             /* MELODY_SMS_RECEIVED + soundSetMelody */
 #if defined(ENABLE_REMOTE_PROVISION)
 #include "functions/dmr_prov.h"          /* SAP 9 PDUs without an ENC header are provisioning frames */
 #endif
@@ -79,7 +80,7 @@ typedef struct
 } dmrSmsStore_t;
 
 static dmrSmsStore_t   s_store   DMR_AES_CCM;
-static uint8_t         s_loaded  DMR_AES_CCM;  /* CCM is not zeroed at boot -> guard init */
+static uint8_t         s_inited;               /* main RAM (.bss, zeroed at boot) -> idempotent init guard */
 static dmrSmsMessage_t s_scratch;                /* copy-out buffer for dmrSmsGet (main RAM, not CCM) */
 
 static void runtimeReset(void);
@@ -122,9 +123,10 @@ static int store_chain_valid(void)
 
 void dmrSmsInit(void)
 {
+	if (s_inited) { return; }
+	s_inited = 1;
 	uint8_t *blk = (uint8_t *)&s_store;
 	runtimeReset();     /* clear CCM runtime state (counters, flags) before first use */
-	s_loaded = 1;
 	dmrAesLoadKeys();   /* ensure the key store is populated for RX decrypt */
 	if (codeplugGetOpenGD77CustomDataBounded(CODEPLUG_CUSTOM_DATA_TYPE_MESSAGES, blk, (int)sizeof s_store) &&
 			(memcmp(s_store.magic, "MSGV", 4) == 0) && (s_store.version == 2) &&
@@ -135,7 +137,7 @@ void dmrSmsInit(void)
 	store_blank();      /* fresh, corrupted, or an old "MSGS" v1 block -> start empty */
 }
 
-static void store_ensure(void) { if (!s_loaded) { dmrSmsInit(); } }
+static void store_ensure(void) { if (!s_inited) { dmrSmsInit(); } }
 
 static void store_save(void)
 {
@@ -413,7 +415,8 @@ static void cfg_load(void)
 	memset(&s_cfg, 0, sizeof s_cfg);
 }
 
-static void cfg_ensure(void) { if (!s_cfgLoaded) { cfg_load(); } }
+void dmrSmsCfgReload(void) { store_ensure(); s_cfgLoaded = 0; }
+static void cfg_ensure(void) { store_ensure(); if (!s_cfgLoaded) { cfg_load(); } }
 
 int dmrSmsPresetCount(void)
 {
@@ -1314,11 +1317,11 @@ void dmrSmsRxBurst(int rxDataType, const uint8_t *p)
 	}
 }
 
-void dmrSmsRxTick(void)
+/* Process one reassembled RX PDU in its own stack frame so pdu[384]/tmp[384]/text[145]
+ * are popped off the stack before UI menu push/render. Returns 1 if a new SMS was stored. */
+static int dmrSmsRxProcessPdu(char *noteOut, size_t noteSize)
 {
-	dmrSmsTxPersistTick();   /* flush any deferred Sent-folder write once the TX has fully un-keyed */
-
-	if (!s_rxReady) { return; }
+	if (!s_rxReady) { return 0; }
 
 	/* snapshot the FULL pdu (incl. pad+crc32), then release the ISR buffer */
 	uint8_t pdu[384];
@@ -1342,12 +1345,12 @@ void dmrSmsRxTick(void)
 
 	/* An IP/UDP/TMS packet is at least 32 bytes (its decoders say so themselves); short data
 	 * and the stock DMR format can be a few bytes plus the CRC32. */
-	if (pduLen < 8) { return; }
+	if (pduLen < 8) { return 0; }
 
 	/* Addressing: a private (individual) SMS is ours only when it is sent to our DMR ID (or
 	 * all-call). Everything else on the channel is somebody else's conversation. Group messages
 	 * are accepted for any talkgroup, like the voice path with the TG filter off. */
-	if (!group && (dst != trxDMRID) && (dst != 0xFFFFFFu)) { return; }
+	if (!group && (dst != trxDMRID) && (dst != 0xFFFFFFu)) { return 0; }
 
 	/* Validate the data-PDU CRC32 over [ct+pad] before trusting the bytes. This rejects
 	 * reassemblies that mixed blocks across retransmits (a missed burst/header) — without it
@@ -1355,14 +1358,14 @@ void dmrSmsRxTick(void)
 	{
 		uint32_t want = ((uint32_t)pdu[pduLen - 4] << 24) | ((uint32_t)pdu[pduLen - 3] << 16) |
 				((uint32_t)pdu[pduLen - 2] << 8) | (uint32_t)pdu[pduLen - 1];
-		if (crc32_dmr(pdu, pduLen) != want) { return; }   /* corrupted reassembly -> drop */
+		if (crc32_dmr(pdu, pduLen) != want) { return 0; }   /* corrupted reassembly -> drop */
 	}
 
 #if defined(ENABLE_REMOTE_PROVISION)
 	/* SAP 9 without an ENC header: a provisioning frame, never an SMS. The module takes it
 	 * (addressing, MAC, sequence, operation) and says so; a SAP 9 PDU that is not framed as
 	 * one (an encrypted SMS whose ENC header burst was lost) falls through to the decoders. */
-	if (!group && !enc && !defined && (sap == DMR_PROV_SAP) && dmrProvRxPdu(pdu, pduLen, peer, dst)) { return; }
+	if (!group && !enc && !defined && (sap == DMR_PROV_SAP) && dmrProvRxPdu(pdu, pduLen, peer, dst)) { return 0; }
 #endif
 
 	char text[DMR_SMS_TEXT_MAX + 1];
@@ -1432,7 +1435,7 @@ void dmrSmsRxTick(void)
 			if (r > 0) { got = r; pt = pdu; fmt = RX_FMT_TYT; }
 		}
 	}
-	if (got <= 0 || pt == NULL) { return; }   /* wrong/no key, not IPv4/UDP, or not an SMS */
+	if (got <= 0 || pt == NULL) { return 0; }   /* wrong/no key, not IPv4/UDP, or not an SMS */
 
 	/* Duplicate of the message we just stored (an unacknowledged confirmed-delivery retry):
 	 * same sender, same format, same IPv4 identification and TMS sequence byte (the DMR format
@@ -1445,7 +1448,7 @@ void dmrSmsRxTick(void)
 		if ((fmt != RX_FMT_SHORT) && s_lastRxValid && (peer == s_lastRxPeer) && (fmt == s_lastRxFmt) &&
 				(ipId == s_lastRxIpId) && (tmsSeq == s_lastRxTmsSeq))
 		{
-			return;
+			return 0;
 		}
 		/* ... or the sender's TMS-layer repeat of the message we stored a moment ago */
 		if (s_lastRxValid && ((uint32_t)(now - s_lastRxMs) < DMR_SMS_DUP_WINDOW_MS))
@@ -1454,7 +1457,7 @@ void dmrSmsRxTick(void)
 			if (last && (last->peerId == peer) && (last->textLen == got) && (memcmp(last->text, text, (size_t)got) == 0))
 			{
 				s_lastRxIpId = ipId; s_lastRxTmsSeq = tmsSeq; s_lastRxFmt = fmt;   /* its own link-layer repeats, too */
-				return;
+				return 0;
 			}
 		}
 		s_lastRxPeer = peer; s_lastRxIpId = ipId; s_lastRxTmsSeq = tmsSeq; s_lastRxFmt = fmt; s_lastRxValid = 1;
@@ -1463,11 +1466,27 @@ void dmrSmsRxTick(void)
 
 	store_add(DMR_SMS_FLAG_UNREAD | (group ? DMR_SMS_FLAG_GROUP : 0), peer, text, got);
 	s_diagMsg++;
+	snprintf(noteOut, noteSize, "SMS: %s", text);
+	return 1;
+}
 
-	/* notify the user */
+void dmrSmsRxTick(void)
+{
+	dmrSmsTxPersistTick();   /* flush any deferred Sent-folder write once the TX has fully un-keyed */
+
 	char note[DMR_SMS_TEXT_MAX + 12];
-	snprintf(note, sizeof note, "SMS: %s", text);
-	uiNotificationShow(NOTIFICATION_TYPE_MESSAGE, NOTIFICATION_ID_MESSAGE, 4000, note, true);
+	if (!dmrSmsRxProcessPdu(note, sizeof note)) { return; }
+
+	/* notify the user (only reached for valid/decrypted, non-duplicate SMS) */
+	displayLightTrigger(true);
+	if (nonVolatileSettings.audioPromptMode != AUDIO_PROMPT_MODE_SILENT)
+	{
+		soundSetMelody(MELODY_SMS_RECEIVED);
+	}
+	if (!menuMessagesShowNewAlert())
+	{
+		uiNotificationShow(NOTIFICATION_TYPE_MESSAGE, NOTIFICATION_ID_MESSAGE, 4000, note, true);
+	}
 }
 
 /* Clear all CCM runtime state to known values (see the forward decl up top). */
