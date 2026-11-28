@@ -19,4 +19,4 @@
 * Кириллические шрифты добавлены для экранов `HX8353E` (линейка `MD-UV380` / `MD-UV390` / `DM-1701`), сборка для `RD-5R` не тестировалась.
 
 ---
-Co-authored-by: Gemini Argon, Qwen4-Max
+Co-authored-by: Gemini Argon, Qwen4-Max, Gemini Hydrogen, Gemini Neon
